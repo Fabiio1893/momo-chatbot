@@ -460,7 +460,8 @@ def get_configured_api_key() -> str:
     return api_key
 
 
-def answer_question(question: str) -> dict[str, Any]:
+def answer_question(question: str, user_context: dict[str, Any] | None = None) -> dict[str, Any]:
+    _ = user_context
     api_key = get_configured_api_key()
     driver = get_configured_driver()
 

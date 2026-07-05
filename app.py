@@ -2,17 +2,20 @@ import os
 
 import streamlit as st
 
-for key in (
-    "NEO4J_URI",
-    "NEO4J_USER",
-    "NEO4J_USERNAME",
-    "NEO4J_PASSWORD",
-    "NEO4J_DATABASE",
-    "OPENAI_API_KEY",
-    "OPENAI_MODEL",
-):
-    if key in st.secrets and key not in os.environ:
-        os.environ["NEO4J_USER" if key == "NEO4J_USERNAME" else key] = str(st.secrets[key])
+try:
+    for key in (
+        "NEO4J_URI",
+        "NEO4J_USER",
+        "NEO4J_USERNAME",
+        "NEO4J_PASSWORD",
+        "NEO4J_DATABASE",
+        "OPENAI_API_KEY",
+        "OPENAI_MODEL",
+    ):
+        if key in st.secrets and key not in os.environ:
+            os.environ["NEO4J_USER" if key == "NEO4J_USERNAME" else key] = str(st.secrets[key])
+except Exception:
+    pass
 
 from rag import answer_question, cypher_query, get_configured_api_key, get_configured_driver
 
