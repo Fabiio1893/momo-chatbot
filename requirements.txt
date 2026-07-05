@@ -2,3 +2,5 @@ streamlit>=1.36
 neo4j>=5.20
 openai>=1.40
 python-dotenv>=1.0
+fastapi>=0.111
+uvicorn[standard]>=0.30
