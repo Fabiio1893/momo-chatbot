@@ -122,6 +122,10 @@ NEO4J_USER = get_cfg("NEO4J_USER")
 NEO4J_PASSWORD = get_cfg("NEO4J_PASSWORD")
 NEO4J_DATABASE = get_cfg("NEO4J_DATABASE", "neo4j")
 OPENAI_MODEL = get_cfg("OPENAI_MODEL", "gpt-4.1-mini")
+GRAPH_EXPANSION_HOPS = 2
+SEED_NODE_LIMIT = 12
+GRAPH_TRIPLE_LIMIT = 120
+SOURCE_SECTION_LIMIT = 8
 
 
 @st.cache_resource(show_spinner=False)
@@ -190,13 +194,13 @@ def fallback_terms(question: str) -> list[str]:
 
 def plan_query(api_key: str, question: str) -> dict[str, list[str]]:
     prompt = f"""
-You are preparing graph retrieval for a MOMo ontology knowledge graph about nuclear engineering.
-The ontology is the gold standard. Neo4j is only a downstream graph view.
+Translate the user's plain-language question into retrieval hints for a MOMo nuclear-engineering knowledge graph.
+The user may not know any internal identifiers or modeling vocabulary. Do not assume they intended internal concepts unless they explicitly named them.
 
 Extract:
-- searchTerms: ontology terms likely to appear in node id, name, description, question, or property value.
-- competencyQuestionIds: exact CQ ids if the user mentions or implies one.
-- moduleIds: exact module ids if obvious, such as MOD-SafetyRisk or MOD-WasteDisposal.
+- searchTerms: concise domain terms, synonyms, acronyms, named concepts, and likely labels from the user's question.
+- competencyQuestionIds: exact CQ ids only when the user explicitly wrote an id like CQ-001.
+- moduleIds: exact module ids only when the user explicitly wrote an id like MOD-SafetyRisk.
 
 Return JSON with exactly these keys:
 {{"searchTerms": [], "competencyQuestionIds": [], "moduleIds": []}}
@@ -410,7 +414,7 @@ def format_source_sections(sections: list[dict[str, Any]]) -> str:
         elif page_start is not None:
             page_text = f", page {page_start}"
         lines.append(
-            f"- {section.get('id')} ({label}{page_text}; sources {section.get('sourceIds', [])}; CQs {section.get('cqIds', [])}): {excerpt}"
+            f"- {section.get('id')} ({label}{page_text}; sources {section.get('sourceIds', [])}): {excerpt}"
         )
     return "\n".join(lines)
 
@@ -418,15 +422,14 @@ def format_source_sections(sections: list[dict[str, Any]]) -> str:
 def answer_with_context(api_key: str, question: str, graph_context: str, evidence_context: str) -> str:
     client = get_openai_client(api_key)
     system = """
-You are the MOMo ontology chatbot for this repository.
-The ontology wiki is the gold standard. Neo4j is a downstream review/query graph derived from that ontology.
+You answer user questions about MOMo and nuclear engineering from retrieved graph facts and source excerpts.
 
-Answer only from the provided graph context and source-section evidence.
-Do not invent classes, relations, facts, sources, page numbers, or instance-to-instance edges.
-If the context is insufficient, say what is not covered by the graph context.
-Explain ontology structure when helpful: modules, classes, relations, competency questions, instances, and source evidence.
+Use only the provided context and evidence.
+Do not invent facts, sources, page numbers, relationships, or recommendations.
+If the context is insufficient, say clearly that the available knowledge graph evidence does not answer the question.
+Do not mention internal retrieval details, competency questions, ontology modeling, or Neo4j unless the user explicitly asks about how the system works.
 Answer in the user's language.
-End with a short "Sources / Evidence" section when source-section evidence is available.
+When evidence is available, end with a short "Sources / Evidence" section.
 """
     user = f"""
 USER QUESTION:
@@ -448,38 +451,18 @@ SOURCE-SECTION EVIDENCE:
     return response.choices[0].message.content.strip()
 
 
-st.set_page_config(page_title="MOMo Ontology Chatbot", layout="wide")
-st.title("MOMo Ontology Chatbot")
-st.caption("Answers from the ontology-derived Neo4j graph. The wiki remains the gold standard.")
+st.set_page_config(page_title="MOMo Chatbot", layout="wide")
+st.title("MOMo Chatbot")
+st.caption("Ask a question. Answers are limited to the available MOMo knowledge graph evidence.")
 
-with st.sidebar:
-    st.header("Configuration")
-    default_key = get_cfg("OPENAI_API_KEY", "") or ""
-    api_key = st.text_input(
-        "OpenAI API key",
-        type="password",
-        value=st.session_state.get("OPENAI_API_KEY", default_key),
-    )
-    if api_key:
-        st.session_state["OPENAI_API_KEY"] = api_key
-    else:
-        st.warning("Enter an OpenAI API key to use the chatbot.")
-        st.stop()
+api_key = get_cfg("OPENAI_API_KEY")
+if not api_key:
+    st.error("OpenAI API key missing. Set OPENAI_API_KEY in Streamlit secrets or environment variables.")
+    st.stop()
 
-    if not (NEO4J_URI and NEO4J_USER and NEO4J_PASSWORD):
-        st.error("Set NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD in environment variables or Streamlit secrets.")
-        st.stop()
-
-    st.write("Neo4j URI:", NEO4J_URI)
-    st.write("Neo4j database:", NEO4J_DATABASE)
-    st.write("OpenAI model:", OPENAI_MODEL)
-    st.write("Local secrets file:", "loaded" if LOCAL_SECRETS_CONFIG else "not found")
-    st.write("Local config file:", "loaded" if LOCAL_CONFIG else "not found")
-
-    hops = st.slider("Graph expansion hops", 1, 3, 2)
-    seed_limit = st.slider("Seed nodes", 5, 30, 12)
-    triple_limit = st.slider("Graph triples", 25, 250, 120)
-    evidence_limit = st.slider("Source sections", 3, 20, 8)
+if not (NEO4J_URI and NEO4J_USER and NEO4J_PASSWORD):
+    st.error("Neo4j configuration missing. Set NEO4J_URI, NEO4J_USER, and NEO4J_PASSWORD in Streamlit secrets or environment variables.")
+    st.stop()
 
 driver = get_driver(NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD)
 try:
@@ -495,7 +478,7 @@ for message in st.session_state.messages:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
 
-question = st.chat_input("Ask a competency question or an ontology question...")
+question = st.chat_input("Ask a question...")
 
 if question:
     st.session_state.messages.append({"role": "user", "content": question})
@@ -503,17 +486,17 @@ if question:
         st.markdown(question)
 
     with st.chat_message("assistant"):
-        with st.spinner("Retrieving ontology graph context..."):
-            query_plan = plan_query(st.session_state["OPENAI_API_KEY"], question)
+        with st.spinner("Searching the knowledge graph..."):
+            query_plan = plan_query(api_key, question)
             seed_rows = find_seed_nodes(
                 driver,
                 query_plan["searchTerms"],
                 query_plan["competencyQuestionIds"],
                 query_plan["moduleIds"],
-                seed_limit,
+                SEED_NODE_LIMIT,
             )
             seed_ids = [row["id"] for row in seed_rows if row.get("id")]
-            triples = expand_graph_context(driver, seed_ids, hops, triple_limit)
+            triples = expand_graph_context(driver, seed_ids, GRAPH_EXPANSION_HOPS, GRAPH_TRIPLE_LIMIT)
             scoped_cq_ids, scoped_module_ids, scoped_source_ids = collect_scope_from_triples(triples)
 
             cq_ids = list(dict.fromkeys(query_plan["competencyQuestionIds"] + scoped_cq_ids))
@@ -526,27 +509,21 @@ if question:
                 cq_ids,
                 module_ids,
                 source_ids,
-                evidence_limit,
+                SOURCE_SECTION_LIMIT,
             )
 
             graph_context = format_triples(triples)
             evidence_context = format_source_sections(source_sections)
-            answer = answer_with_context(
-                st.session_state["OPENAI_API_KEY"],
-                question,
-                graph_context,
-                evidence_context,
-            )
+            if not graph_context and not evidence_context:
+                answer = "Ich finde dazu keine ausreichenden Informationen in der verfügbaren Wissensgraph-Evidenz."
+            else:
+                answer = answer_with_context(
+                    api_key,
+                    question,
+                    graph_context,
+                    evidence_context,
+                )
 
         st.markdown(answer)
-        with st.expander("Retrieval details"):
-            st.markdown("**Query plan**")
-            st.json(query_plan)
-            st.markdown("**Seed nodes**")
-            st.json(seed_rows)
-            st.markdown("**Graph context**")
-            st.text(graph_context or "No graph context retrieved.")
-            st.markdown("**Source-section evidence**")
-            st.text(evidence_context or "No source-section evidence retrieved.")
 
     st.session_state.messages.append({"role": "assistant", "content": answer})
