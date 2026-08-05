@@ -118,7 +118,7 @@ def get_cfg(key: str, default: str | None = None) -> str | None:
 
 
 NEO4J_URI = get_cfg("NEO4J_URI")
-NEO4J_USER = get_cfg("NEO4J_USER")
+NEO4J_USER = get_cfg("NEO4J_USER") or get_cfg("NEO4J_USERNAME")
 NEO4J_PASSWORD = get_cfg("NEO4J_PASSWORD")
 NEO4J_DATABASE = get_cfg("NEO4J_DATABASE", "neo4j")
 OPENAI_MODEL = get_cfg("OPENAI_MODEL", "gpt-4.1-mini")
@@ -188,25 +188,45 @@ def fallback_terms(question: str) -> list[str]:
     return list(dict.fromkeys(cq_ids + terms))[:10]
 
 
-def plan_query(api_key: str, question: str) -> dict[str, list[str]]:
+def plan_query(api_key: str, question: str, conversation_context: str = "") -> dict[str, Any]:
     prompt = f"""
-Translate the user's plain-language question into retrieval hints for a MOMo nuclear-engineering knowledge graph.
-The user may not know any internal identifiers or modeling vocabulary. Do not assume they intended internal concepts unless they explicitly named them.
+Classify the user's message and, when useful, translate it into retrieval hints for a MOMo nuclear-engineering knowledge graph.
+
+The assistant should support natural conversation, not only direct question answering.
+Treat greetings, thanks, acknowledgements, social remarks, and vague continuations as conversational unless they need graph evidence.
+For factual MOMo or nuclear-engineering claims, retrieval is required.
+The user may not know internal identifiers or modeling vocabulary. Do not assume they intended internal concepts unless they explicitly named them.
 
 Extract:
+- responseMode:
+  - "conversational" for greetings, thanks, short acknowledgements, or non-factual chat.
+  - "retrieve" for factual questions or requests that need MOMo evidence.
+  - "clarify" when the user likely wants help but the request is too ambiguous to retrieve useful evidence.
 - searchTerms: concise domain terms, synonyms, acronyms, named concepts, and likely labels from the user's question.
 - competencyQuestionIds: exact CQ ids only when the user explicitly wrote an id like CQ-001.
 - moduleIds: exact module ids only when the user explicitly wrote an id like MOD-SafetyRisk.
 
 Return JSON with exactly these keys:
-{{"searchTerms": [], "competencyQuestionIds": [], "moduleIds": []}}
+{{"responseMode": "conversational", "searchTerms": [], "competencyQuestionIds": [], "moduleIds": []}}
 
-Question:
+Recent conversation:
+{conversation_context or "No prior conversation."}
+
+User message:
 {question}
 """
     data = llm_json(api_key, prompt)
     if not isinstance(data, dict):
-        return {"searchTerms": fallback_terms(question), "competencyQuestionIds": [], "moduleIds": []}
+        return {
+            "responseMode": "retrieve",
+            "searchTerms": fallback_terms(question),
+            "competencyQuestionIds": [],
+            "moduleIds": [],
+        }
+
+    response_mode = str(data.get("responseMode", "retrieve")).strip().lower()
+    if response_mode not in {"conversational", "retrieve", "clarify"}:
+        response_mode = "retrieve"
 
     search_terms = [str(x).strip() for x in data.get("searchTerms", []) if str(x).strip()]
     cq_ids = [str(x).strip().upper() for x in data.get("competencyQuestionIds", []) if str(x).strip()]
@@ -221,6 +241,7 @@ Question:
         search_terms = fallback_terms(question)
 
     return {
+        "responseMode": response_mode,
         "searchTerms": list(dict.fromkeys(search_terms))[:12],
         "competencyQuestionIds": list(dict.fromkeys(cq_ids))[:8],
         "moduleIds": list(dict.fromkeys(module_ids))[:8],
@@ -415,17 +436,59 @@ def format_source_sections(sections: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def format_conversation(messages: list[dict[str, Any]], limit: int = 8) -> str:
+    lines = []
+    for message in messages[-limit:]:
+        role = str(message.get("role", "user"))
+        content = str(message.get("content", "")).strip()
+        if content:
+            lines.append(f"{role}: {content}")
+    return "\n".join(lines)
+
+
+def answer_conversational(api_key: str, message: str, conversation_context: str, mode: str) -> str:
+    client = get_openai_client(api_key)
+    system = """
+You are the MOMo chatbot.
+
+Support a natural, friendly conversation flow.
+You may greet the user, acknowledge what they said, ask a brief clarifying question, or help them formulate a MOMo-related question.
+Do not make factual claims about MOMo, nuclear engineering, sources, graph contents, page numbers, or recommendations without retrieved evidence.
+If the user asks something ambiguous, ask one concise clarifying question.
+Answer in the user's language.
+"""
+    user = f"""
+Conversation mode: {mode}
+
+Recent conversation:
+{conversation_context or "No prior conversation."}
+
+User message:
+{message}
+"""
+    response = client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    )
+    return response.choices[0].message.content.strip()
+
+
 def answer_with_context(api_key: str, question: str, graph_context: str, evidence_context: str) -> str:
     client = get_openai_client(api_key)
     system = """
-You answer user questions about MOMo and nuclear engineering from retrieved graph facts and source excerpts.
+You are the MOMo chatbot. You answer factual MOMo and nuclear-engineering questions from retrieved graph facts and source excerpts.
+
+Keep the conversation natural and concise. It is okay to acknowledge the user's phrasing, connect to the previous turn, or ask a short follow-up when useful.
 
 Use only the provided context and evidence.
 Do not invent facts, sources, page numbers, relationships, or recommendations.
 If the context is insufficient, say clearly that the available knowledge graph evidence does not answer the question.
 Do not mention internal retrieval details, competency questions, ontology modeling, or Neo4j unless the user explicitly asks about how the system works.
 Answer in the user's language.
-When evidence is available, end with a short "Sources / Evidence" section.
+When evidence is available and the answer contains factual claims, end with a short "Sources / Evidence" section.
 """
     user = f"""
 USER QUESTION:
@@ -461,11 +524,29 @@ def get_configured_api_key() -> str:
 
 
 def answer_question(question: str, user_context: dict[str, Any] | None = None) -> dict[str, Any]:
-    _ = user_context
     api_key = get_configured_api_key()
     driver = get_configured_driver()
+    conversation_context = format_conversation((user_context or {}).get("messages", []))
 
-    query_plan = plan_query(api_key, question)
+    query_plan = plan_query(api_key, question, conversation_context)
+
+    if query_plan["responseMode"] in {"conversational", "clarify"}:
+        answer = answer_conversational(
+            api_key,
+            question,
+            conversation_context,
+            query_plan["responseMode"],
+        )
+        return {
+            "answer": answer,
+            "queryPlan": query_plan,
+            "seedNodes": [],
+            "seedIds": [],
+            "graphTripleCount": 0,
+            "sourceSections": [],
+            "sourceSectionIds": [],
+        }
+
     seed_rows = find_seed_nodes(
         driver,
         query_plan["searchTerms"],
@@ -505,6 +586,9 @@ def answer_question(question: str, user_context: dict[str, Any] | None = None) -
     return {
         "answer": answer,
         "queryPlan": query_plan,
+        "seedNodes": seed_rows,
         "seedIds": seed_ids,
+        "graphTripleCount": len(triples),
+        "sourceSections": source_sections,
         "sourceSectionIds": [section.get("id") for section in source_sections if section.get("id")],
     }

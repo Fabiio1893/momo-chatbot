@@ -22,7 +22,9 @@ from rag import answer_question, cypher_query, get_configured_api_key, get_confi
 
 st.set_page_config(page_title="MOMo Chatbot", layout="wide")
 st.title("MOMo Chatbot")
-st.caption("Ask a question. Answers are limited to the available MOMo knowledge graph evidence.")
+st.caption("Chat about MOMo. Factual claims are grounded in the available MOMo knowledge graph evidence.")
+
+show_debug = st.sidebar.toggle("Show RAG debug", value=True)
 
 try:
     get_configured_api_key()
@@ -48,19 +50,35 @@ if "messages" not in st.session_state:
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
+        if show_debug and message.get("debug"):
+            with st.expander("RAG debug", expanded=False):
+                st.json(message["debug"])
 
-question = st.chat_input("Ask a question...")
+message_text = st.chat_input("Ask anything about MOMo...")
 
-if question:
-    st.session_state.messages.append({"role": "user", "content": question})
+if message_text:
+    st.session_state.messages.append({"role": "user", "content": message_text})
     with st.chat_message("user"):
-        st.markdown(question)
+        st.markdown(message_text)
 
     with st.chat_message("assistant"):
-        with st.spinner("Searching the knowledge graph..."):
-            result = answer_question(question)
+        with st.spinner("Thinking..."):
+            result = answer_question(
+                message_text,
+                user_context={"messages": st.session_state.messages[-10:]},
+            )
             answer = result["answer"]
+            debug = {
+                "queryPlan": result.get("queryPlan"),
+                "seedNodes": result.get("seedNodes"),
+                "graphTripleCount": result.get("graphTripleCount"),
+                "sourceSections": result.get("sourceSections"),
+                "sourceSectionIds": result.get("sourceSectionIds"),
+            }
 
         st.markdown(answer)
+        if show_debug:
+            with st.expander("RAG debug", expanded=True):
+                st.json(debug)
 
-    st.session_state.messages.append({"role": "assistant", "content": answer})
+    st.session_state.messages.append({"role": "assistant", "content": answer, "debug": debug})

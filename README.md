@@ -1,6 +1,6 @@
 # MOMo Chatbot
 
-This chatbot answers user questions from the MOMo knowledge graph and retrieved source evidence. If the graph evidence does not cover a question, the chatbot should say so instead of filling gaps.
+This chatbot supports natural conversation about MOMo. Factual answers are grounded in the MOMo knowledge graph and retrieved source evidence. If the graph evidence does not cover a question, the chatbot should say so instead of filling gaps.
 
 The project has two interfaces over the same RAG pipeline:
 
